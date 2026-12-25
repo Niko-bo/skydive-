@@ -78,6 +78,8 @@ window.__ModuleLoader__.load({
       commandDescription: '把说的话识别成文字，作为消息发送给 Skydive。',
       ttsTitle: '回复播报',
       ttsDescription: '用本地语音模型朗读 Skydive 的回复。',
+      reportTitle: '语音汇报',
+      reportDescription: '开启后，Skydive 干活时用简短口语向你汇报进展和想法，像聊天一样自然；口头汇报独立于正文，不再逐字朗读正文。需要“回复播报”和语音模型就绪。',
       ttsSpeedLabel: '语速',
       ttsSpeedHint: '1.0 为原速，最高 3.0。',
       ttsVolumeLabel: '音量',
@@ -274,6 +276,8 @@ window.__ModuleLoader__.load({
       commandDescription: 'Transcribes what you say and sends it to Skydive as a message.',
       ttsTitle: 'Spoken replies',
       ttsDescription: 'Reads Skydive replies aloud with the local speech model.',
+      reportTitle: 'Spoken progress reports',
+      reportDescription: 'When on, Skydive gives short conversational progress updates while it works — separate from the written reply, which is no longer read aloud word for word. Requires Spoken replies and a ready voice model.',
       ttsSpeedLabel: 'Speed',
       ttsSpeedHint: '1.0 is normal speed; up to 3.0.',
       ttsVolumeLabel: 'Volume',
@@ -1369,6 +1373,10 @@ window.__ModuleLoader__.load({
               switchRow(text.ttsTitle, text.ttsDescription, ttsOn, text.ttsTitle, (enabled) => {
                 remember('ttsEnabled', enabled)
                 save({ ttsEnabled: enabled })
+              }),
+              switchRow(text.reportTitle, text.reportDescription, shown('reportEnabled') === true, text.reportTitle, (enabled) => {
+                remember('reportEnabled', enabled)
+                save({ reportEnabled: enabled })
               }),
               ttsOn ? h('div', { key: 'sliders', className: 'dsh-skydive-set-voice-sliders' },
                 sliderField('ttsSpeed', {

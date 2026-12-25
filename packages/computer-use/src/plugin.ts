@@ -66,6 +66,7 @@ import { pairScreenshotFiles, writeDesktopScreenshots } from './screenshot.ts'
 import { delay } from './wait.ts'
 import { LONG_WAIT_SECONDS, WAIT_SECONDS, requireLongWaitSeconds } from './wait-args.ts'
 import { registerGuideAnnotate } from './guide.ts'
+import { registerVoiceReport } from './voice-report.ts'
 
 import type {} from './overlay-guard.ts'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -279,6 +280,8 @@ export function applyComputerUse(
   installCoordinateMode(ctx)
   // Guidance marks are not GUI input: they teach the user where to look or click.
   registerGuideAnnotate(ctx)
+  // Local addition: spoken progress reports (enabled by the 语音汇报 switch).
+  registerVoiceReport(ctx)
   ctx.systemPrompt.section({
     name: 'tool:computer-use',
     order: POLICY_SECTION_ORDER,

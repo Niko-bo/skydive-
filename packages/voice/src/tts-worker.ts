@@ -49,14 +49,10 @@ function engine(lang: 'zh' | 'en'): OfflineTts {
   }
   if (lang === 'zh' && existsSync(join(dir, 'lexicon.txt'))) matcha.lexicon = join(dir, 'lexicon.txt')
   if (lang === 'en' && existsSync(join(dir, 'espeak-ng-data'))) matcha.dataDir = join(dir, 'espeak-ng-data')
-  const ruleFsts = ['date.fst', 'number.fst', 'phone.fst']
-    .map((name) => join(dir, name))
-    .filter((file) => existsSync(file))
   const tts = new sherpa.OfflineTts({
     model: { matcha },
     maxNumSentences: 1,
     silenceScale: 0.2,
-    ...(ruleFsts.length > 0 ? { ruleFsts: ruleFsts.join(',') } : {}),
   }) as OfflineTts
   if (lang === 'en') english = tts
   else chinese = tts

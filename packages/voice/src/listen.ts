@@ -96,9 +96,9 @@ export interface ListenInput {
 export function listenMode(input: ListenInput): ListenMode {
   // A translation closes the ears entirely, before the interjection branch can claim them.
   if (input.translationBusy === true) return 'off'
-  // 连续监听暂停：整只麦克风都关掉，直到用户明确恢复。写在 agentBusy 分支之前，
-  // 这样停止/接管后旧回合还没收尾的几十毫秒里也不会重新开麦。
-  if (input.continuous === true && input.paused === true) return 'off'
+  // 显式暂停（连续模式或唤醒词模式的固定命令列）：整只麦克风都关掉，直到用户
+  // 明确恢复。写在 agentBusy 分支之前，这样停止/接管后旧回合还没收尾也不会重开麦。
+  if (input.paused === true) return 'off'
   if (input.questionOpen || input.localBusy || input.stopping || !input.micOpen) return 'off'
   if (input.agentBusy || input.bodyBusy) {
     if (!input.interjectEnabled) return 'off'
@@ -161,7 +161,7 @@ export function holdsDevice(input: DeviceInput): boolean {
   // A translation wants no decoder, so the device is released and the system microphone
   // indicator goes out for the few seconds the answer streams in.
   if (input.translationBusy === true) return false
-  if (input.continuous === true && input.paused === true) return false
+  if (input.paused === true) return false
   const wakeReady = input.wakeEnabled && hasWakeWord(input.wakeWords) && input.wakeModel
   const commandReady = input.commandEnabled && input.asrModel
   if (!wakeReady && !commandReady) return false

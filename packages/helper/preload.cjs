@@ -25,6 +25,9 @@ contextBridge.exposeInMainWorld('dshSkydive', {
   setExpanded(expanded, height) {
     return ipcRenderer.invoke('skydive:expand', Boolean(expanded), typeof height === 'number' && Number.isFinite(height) ? height : undefined)
   },
+  quickTuck() {
+    return ipcRenderer.invoke('skydive:quick-tuck')
+  },
   setHover(pill) {
     return ipcRenderer.invoke('skydive:hover', pill === true)
   },
@@ -233,5 +236,24 @@ contextBridge.exposeInMainWorld('dshSkydive', {
   },
   onTypingToggle(callback) {
     ipcRenderer.on('skydive:typing-toggle', () => callback())
+  },
+  // Local voice settings window (opened by the gear in the floating composer).
+  openVoiceSettings() {
+    ipcRenderer.send('skydive:open-voice-settings-window')
+  },
+  getVoiceSettings() {
+    return ipcRenderer.invoke('skydive:voice-settings-get')
+  },
+  saveVoiceSettings(value) {
+    return ipcRenderer.invoke('skydive:voice-settings-save', value)
+  },
+  chooseVoiceAudio() {
+    return ipcRenderer.invoke('skydive:voice-settings-choose-audio')
+  },
+  saveVoiceprintSample(data) {
+    return ipcRenderer.invoke('skydive:voice-settings-save-voiceprint', data)
+  },
+  getVoiceprintInfo() {
+    return ipcRenderer.invoke('skydive:voice-settings-voiceprint-info')
   },
 })

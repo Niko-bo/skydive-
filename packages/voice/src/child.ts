@@ -21,7 +21,7 @@ import { DEFAULT_QWEN_SPEED, DEFAULT_QWEN_VOICE } from './qwen.ts'
 import { isRecoverableSpeakerError } from './speaker.ts'
 import { DEFAULT_TTS_VOLUME, scaledSample } from './volume.ts'
 import { captureBinary, CpalCapture, NativeCapture, type CaptureSource } from './capture.ts'
-import { type VoiceSettings } from './settings.ts'
+import { type TimbreProfile, type VoiceSettings } from './settings.ts'
 
 const require = createRequire(import.meta.url)
 const TARGET_RATE = 16000
@@ -41,6 +41,45 @@ function debug(message: string): void {
   } catch {
     // Diagnostics must never take speech down.
   }
+}
+
+/** Decode the PCM WAV that GPT-SoVITS returns (16-bit mono, usually 32 kHz). */
+function decodeWav(bytes: Uint8Array): { samples: Float32Array, sampleRate: number } | undefined {
+  if (bytes.byteLength < 44) return undefined
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const tag = (at: number): string => String.fromCharCode(bytes[at] ?? 0, bytes[at + 1] ?? 0, bytes[at + 2] ?? 0, bytes[at + 3] ?? 0)
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return undefined
+  let pos = 12
+  let format = 0
+  let channels = 0
+  let sampleRate = 0
+  let bits = 0
+  let data: Uint8Array | undefined
+  while (pos + 8 <= bytes.byteLength) {
+    const id = tag(pos)
+    const size = view.getUint32(pos + 4, true)
+    const from = pos + 8
+    if (from + size > bytes.byteLength) break
+    if (id === 'fmt ' && size >= 16) {
+      format = view.getUint16(from, true)
+      channels = view.getUint16(from + 2, true)
+      sampleRate = view.getUint32(from + 4, true)
+      bits = view.getUint16(from + 14, true)
+    } else if (id === 'data') {
+      data = bytes.subarray(from, from + size)
+    }
+    pos = from + size + (size & 1)
+  }
+  if (data === undefined || channels < 1 || sampleRate < 1 || bits !== 16 || (format !== 1 && format !== 0xfffe)) return undefined
+  const frames = Math.floor(data.byteLength / (2 * channels))
+  const samples = new Float32Array(frames)
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  for (let i = 0; i < frames; i += 1) {
+    let sum = 0
+    for (let c = 0; c < channels; c += 1) sum += dv.getInt16((i * channels + c) * 2, true)
+    samples[i] = sum / channels / 32768
+  }
+  return { samples, sampleRate }
 }
 
 interface ConfigureMessage {
@@ -341,6 +380,11 @@ class Engine {
       this.speakWithQwen(id, text, token)
       return
     }
+    const timbre = this.settings?.timbreModels?.find(item => item.id === this.settings?.activeTimbreId)
+    if (timbre !== undefined) {
+      void this.speakWithTimbre(id, text, token, timbre)
+      return
+    }
     const speed = this.settings?.ttsSpeed ?? 1.5
     const volume = this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME
     const worker = this.ensureTts()
@@ -384,6 +428,62 @@ class Engine {
         emit({ type: 'playback', id, phase: 'end' })
       }
     })
+  }
+
+  /** Speak through the chosen local timbre profile (GPT-SoVITS reference-audio zero-shot). */
+  private async speakWithTimbre(id: string, text: string, token: number, timbre: TimbreProfile): Promise<void> {
+    this.armed = { id, token }
+    const speed = Math.max(0.5, Math.min(2, this.settings?.ttsSpeed ?? 1.5))
+    try {
+      debug(`timbre id=${id} name=${timbre.name} chars=${text.length} url=${timbre.apiUrl}`)
+      const response = await fetch(timbre.apiUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          text_lang: 'zh',
+          ref_audio_path: timbre.refAudioPath,
+          prompt_text: timbre.promptText,
+          prompt_lang: timbre.promptLang,
+          text_split_method: 'cut5',
+          batch_size: 1,
+          media_type: 'wav',
+          speed_factor: speed,
+          streaming_mode: false,
+        }),
+        signal: AbortSignal.timeout(180_000),
+      })
+      if (token !== this.speakToken) return
+      if (!response.ok) throw new Error(`GPT-SoVITS HTTP ${response.status}`)
+      const decoded = decodeWav(new Uint8Array(await response.arrayBuffer()))
+      if (token !== this.speakToken) return
+      if (decoded === undefined || decoded.samples.length === 0) throw new Error('GPT-SoVITS returned no WAV samples')
+      if (this.armed?.token === token) this.armed = undefined
+      emit({ type: 'playback', id, phase: 'start' })
+      debug(`timbre id=${id} play samples=${decoded.samples.length} rate=${decoded.sampleRate}`)
+      const line = { text, startedAt: Date.now(), endedAt: undefined as number | undefined }
+      this.noteSpoken(line)
+      try {
+        this.player = playPcm(this.native!.cpal, this.ensureHost(), decoded.samples, decoded.sampleRate, this.settings?.ttsVolume ?? DEFAULT_TTS_VOLUME, (stopped) => {
+          this.player = undefined
+          line.endedAt = Date.now()
+          this.ring.clear()
+          if (token !== this.speakToken && !stopped) return
+          emit({ type: 'playback', id, phase: 'end', ...(stopped ? { stopped: true } : {}) })
+        })
+      } catch (error) {
+        fail(error)
+        this.ring.clear()
+        emit({ type: 'playback', id, phase: 'end' })
+      }
+    } catch (error) {
+      if (token !== this.speakToken) return
+      this.armed = undefined
+      const message = error instanceof Error ? error.message : String(error)
+      debug(`timbre id=${id} error=${message}`)
+      fail(new Error(`本地音色服务失败：${message}`))
+      emit({ type: 'playback', id, phase: 'end' })
+    }
   }
 
   /**

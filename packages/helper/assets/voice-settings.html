@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*">
+  <title>Skydive 语音设置</title>
+  <link rel="stylesheet" href="voice-settings.css">
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <div class="hero-mark" aria-hidden="true">🐋</div>
+      <div>
+        <h1>Skydive 语音设置</h1>
+        <p>唤醒词、音色和语音汇报都在这里。修改会立即保存到本机。</p>
+      </div>
+    </header>
+    <div id="banner" class="banner" role="status" aria-live="polite"></div>
+
+    <section class="card">
+      <div class="card-head"><h2>唤醒词</h2><p>说唤醒词后，Skydive 会回应并开始听你的指令。</p></div>
+      <label for="wake-words">唤醒词（每行一个）</label>
+      <textarea id="wake-words" rows="3" spellcheck="false" placeholder="你好小天"></textarea>
+      <div class="row"><button id="save-wake" class="primary">保存唤醒词</button><span id="wake-state" class="muted"></span></div>
+      <p class="hint">最多 8 条，每条不超过 40 字。当前为唤醒词模式（连续对话模式关闭）；如要改成随时直接说，可在主窗口的设置里打开“连续对话模式”。</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>语音汇报</h2><p>任务进行中，Skydive 用简短口语汇报正在做什么、发现了什么；正文仍照常显示。</p></div>
+      <label class="switch-line"><input id="report-enabled" type="checkbox"><span>开启语音汇报</span><b id="report-state" class="state">关</b></label>
+      <p class="hint">开启后不再逐字朗读长篇正文，模型会在开场、重要进展、收尾时调用语音汇报工具。语音总开关或回复播报关闭时不会出声。</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>音色模型</h2><p>从本机参考音频加载音色。当前通过本机 GPT-SoVITS 服务做零样本音色克隆（需要该服务在运行）。</p></div>
+      <label for="active-timbre">对话使用的音色</label>
+      <div class="row"><select id="active-timbre"></select><button id="use-default">默认音色</button></div>
+      <ul id="timbre-list" class="timbre-list"></ul>
+      <details id="add-timbre-box" open>
+        <summary>加载新的本地音色模型</summary>
+        <div class="form-grid">
+          <label for="timbre-name">音色名称</label><input id="timbre-name" placeholder="例如：纳西妲">
+          <label for="timbre-audio">参考音频（wav / mp3 / flac / ogg / m4a）</label>
+          <div class="row"><input id="timbre-audio" readonly placeholder="尚未选择文件"><button id="choose-audio" type="button">选择音频…</button></div>
+          <label for="timbre-api">本机 GPT-SoVITS 服务地址</label><input id="timbre-api" value="http://127.0.0.1:9880/tts" spellcheck="false">
+          <label for="timbre-text">参考音频里说的话（可选，提高还原度）</label><textarea id="timbre-text" rows="2" placeholder="例如：我想知道有什么办法可以往更深处走吗"></textarea>
+          <label for="timbre-lang">参考音频语言</label>
+          <select id="timbre-lang"><option value="zh">中文</option><option value="en">English</option><option value="ja">日本語</option><option value="ko">한국어</option><option value="yue">粤语</option><option value="auto">自动</option></select>
+        </div>
+        <div class="row"><button id="add-timbre" class="primary">加载并用于对话</button><span id="timbre-state" class="muted"></span></div>
+      </details>
+      <p class="hint">音色只保存在本机设置中，参考音频路径不会上传到云端；合成时发送给上方配置的本地地址。</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>声纹保护</h2><p>先提供开关和本人声纹录入。本阶段只会保存录音样本，声纹识别和拦截将在后续接入。</p></div>
+      <label class="switch-line"><input id="voiceprint-enabled" type="checkbox"><span>只响应我的声音（声纹识别待接入）</span><b id="voiceprint-state" class="state">关</b></label>
+      <p id="voiceprint-info" class="hint">正在读取声纹样本状态…</p>
+      <div class="row"><button id="voiceprint-record" type="button">开始录入声纹（5 秒）</button><span id="voiceprint-progress" class="muted"></span></div>
+      <p class="hint">录入时请本人自然朗读：“你好小天，请听我说话。”录音只保存在这台电脑上，不会上传。</p>
+    </section>
+
+    <footer class="actions"><span>Skydive 1.7.6 · 本地语音设置</span><button id="close" type="button">关闭</button></footer>
+  </main>
+  <script src="voice-settings.js"></script>
+</body>
+</html>

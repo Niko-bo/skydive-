@@ -249,9 +249,9 @@ export class VoiceController {
     return this.live
   }
 
-  /** 连续监听是否停在暂停态（voice-mode=off）。非连续模式下恒为 false。 */
+  /** 语音是否被用户显式暂停（暂停后 voice-mode=off，直到再次点击恢复）。 */
   isPaused(): boolean {
-    return this.continuousOn() && this.paused
+    return this.paused
   }
 
   /** TTS 是否正在实际出声。给 voice-speaking 种子与测试用。 */
@@ -284,7 +284,11 @@ export class VoiceController {
    */
   toggleVoice(): void {
     debug(`voice-toggle continuous=${this.continuousOn()} paused=${this.paused}`)
-    if (!this.continuousOn()) return
+    // Continuous mode can always mute/resume. A pinned ball in wake-word mode is
+    // in command listening, so the same button must also be able to pause that
+    // command column ("typing") and resume it ("continue listening") without
+    // requiring the wake word again. Do not toggle while truly in wake-only mode.
+    if (!this.continuousOn() && !(this.pinned && this.commandEnabled())) return
     this.paused = !this.paused
     if (!this.paused) this.translationQuiet = false
     this.pushListen(false)
@@ -397,6 +401,9 @@ export class VoiceController {
       this.paused = false
       this.translationQuiet = false
     }
+    // Paused is a user mute; leaving continuous mode returns to the wake/command
+    // columns in their normal unmuted state instead of accidentally muting wake.
+    if (!armed && this.continuousArmed) this.paused = false
     this.continuousArmed = armed
     if (!this.live) {
       // The child died or never started. A settings save — including the one that
@@ -575,6 +582,9 @@ export class VoiceController {
     // Track text even while the child is restarting; otherwise the first update after the
     // restart would feed the whole block to the speaker again.
     this.seen.set(key, text)
+    // 语音汇报模式：不再逐字朗读长篇正文，口头内容改由 sky_voice_report 工具提供，
+    // 让音频是简短、自然的口语对话，而正文仍然是完整的书面回复。
+    if (this.options.settings().reportEnabled === true) return
     const silenced = this.silencedSteps.has(stepOf(key))
     debug(`note key=${key} prev=${previous.length} next=${text.length} starts=${starts} muted=${this.muted} silenced=${silenced} live=${this.live} enabled=${this.queue.enabled}`)
     if (this.muted || silenced) return
@@ -596,6 +606,26 @@ export class VoiceController {
   tool(): void {
     if (!this.live) return
     this.apply({ type: 'tool' })
+  }
+
+  /**
+   * 语音汇报：把模型主动提交的一小段口语进展立即交给现有 TTS 队列。
+   * 它与正文是两个独立通道：正文照常显示，语音汇报不会写入文字记录。
+   */
+  speakReport(text: string): { spoken: boolean, enabled: boolean, message: string } {
+    const clean = typeof text === 'string' ? text.trim() : ''
+    if (this.options.settings().reportEnabled !== true) {
+      return { spoken: false, enabled: false, message: '语音汇报开关未开启，没有读出这段汇报。' }
+    }
+    if (clean === '') {
+      return { spoken: false, enabled: true, message: '语音汇报内容为空，没有读出任何内容。' }
+    }
+    if (!this.live || !this.queue.enabled) {
+      return { spoken: false, enabled: true, message: '语音汇报已开启，但语音播报服务还未就绪；这次没有读出来。' }
+    }
+    this.apply({ type: 'local', text: clean.slice(0, 600) })
+    this.poll()
+    return { spoken: true, enabled: true, message: '已通过语音向用户口头汇报。' }
   }
 
   questionOpened(): void {
@@ -837,7 +867,7 @@ export class VoiceController {
 
   /** 开口之后出现了「硬性关掉」的情况，这句就不要了。只是执行结束、正文播完这种变化不算。 */
   private canFinish(mode: 'command' | 'interject'): boolean {
-    if (this.continuousOn() && this.paused) return false
+    if (this.paused) return false
     if (this.questionOpen || this.stopping || localBusy(this.queue) || !this.micOpen) return false
     return mode === 'command' ? this.commandEnabled() : this.interjectEnabled()
   }

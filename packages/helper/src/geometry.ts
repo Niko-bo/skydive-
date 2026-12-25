@@ -58,6 +58,12 @@ export const DROPDOWN_MAX_HEIGHT = 560
  * glide from the drop point to the dock anchor.
  */
 export const SNAP_DURATION_MS = 340
+/** Quiet time with no task and no interaction before the bar curls up into its compact ball. */
+export const IDLE_BALL_AFTER_MS = 3 * 60 * 1000
+/** The idle floating ball is half the normal 86px mark (43px disc), per user request 2026-12-25. */
+export const COMPACT_BALL_SCALE = 0.5
+/** Transparent breathing room around the compact ball (5px each side → 53×53 window). */
+export const COMPACT_BALL_PADDING = 5
 
 export const PANEL_WIDTH = EXPANDED_WINDOW_WIDTH - 2 * (DOCK_MARGIN + 4)
 export const PANEL_WINDOW_WIDTH = EXPANDED_WINDOW_WIDTH
@@ -69,7 +75,14 @@ export const PILL_EXTRA_WIDTH = CLUSTER_WIDTH - BALL_SIZE
 export const CHROME_INSET = DOCK_MARGIN
 
 export type DockSide = 'left' | 'center' | 'right'
+export type EdgeDockSide = 'left' | 'right'
 export type LayoutMode = 'collapsed' | 'expanded'
+
+/** Releasing the mark this close to the left/right work-area edge stores the widget as a side tab. */
+export const EDGE_DOCK_TRIGGER = 28
+/** Physical size of the flushed side tab (50% of the previous 46×86 tab, per user request). */
+export const EDGE_DOCK_WIDTH = 23
+export const EDGE_DOCK_HEIGHT = 43
 
 export interface Rect {
   x: number
@@ -98,6 +111,10 @@ export function easeOutCubic(progress: number): number {
 export interface IndicatorLayout {
   readonly mode: LayoutMode
   readonly expanded: boolean
+  /** True only while the bar is curled up as the tiny floating ball. */
+  readonly compact?: boolean
+  /** Present only while the widget is tucked into a vertical screen edge as a side tab. */
+  readonly edgeDock?: EdgeDockSide
   /** Legacy flag from the hover-capsule layout; always false now (the capsule is always part of the bar). */
   readonly pill: boolean
   readonly dock: DockSide
@@ -303,6 +320,10 @@ export class FloatingPlacement {
   private dock: DockSide = 'center'
   private size: IndicatorSize = DEFAULT_INDICATOR_SIZE
   private dropdownHeight = 0
+  /** Screen position of the mark's top-left after a free drag. Undefined = dock default. */
+  private freeOrigin: Point | undefined
+  private compact = false
+  private edgeDock: EdgeDockSide | undefined
   /** Cursor offset inside the mark, recorded at press and kept for the whole gesture. */
   private grab: Point | undefined
   private dragging = false
@@ -314,15 +335,95 @@ export class FloatingPlacement {
     private readonly onDockChange?: (dock: DockSide) => void,
   ) {}
 
-  private displayNow(): DisplayPair {
-    return this.displayAt(center(this.window.getBounds()))
+  private displayNow(point?: Point): DisplayPair {
+    return this.displayAt(point ?? center(this.window.getBounds()))
   }
 
-  private layoutFor(dock: DockSide, mode: LayoutMode): IndicatorLayout {
-    const display = this.displayNow()
-    return indicatorLayout(mode, dock, display.workArea, this.size, {
+  private layoutFor(dock: DockSide, mode: LayoutMode, at?: Point): IndicatorLayout {
+    const display = this.displayNow(at)
+    const workArea = display.workArea
+    let layout = indicatorLayout(mode, dock, workArea, this.size, {
       dropdownHeight: mode === 'expanded' ? this.dropdownHeight : 0,
     })
+    if (this.compact) {
+      // One small square window around the mark. The invisible margins stay transparent and
+      // click-through, exactly like the collapsed stage; only the 43px disc is interactive.
+      // Shrink about the mark's centre so the curled-up ball stays where the mark was.
+      const markSize = layout.indicatorSize
+      const size = Math.max(1, Math.round(markSize * COMPACT_BALL_SCALE))
+      const side = size + 2 * COMPACT_BALL_PADDING
+      // When the user free-dragged the mark, that anchor (not the dock default) is the
+      // centre to shrink around. The freeOrigin block is skipped for compact state below.
+      const anchorX = this.freeOrigin?.x ?? (layout.bounds.x + layout.indicatorLeft)
+      const anchorY = this.freeOrigin?.y ?? (layout.bounds.y + layout.indicatorTop)
+      const centerX = anchorX + markSize / 2
+      const centerY = anchorY + markSize / 2
+      const x = clamp(Math.round(centerX - side / 2), workArea.x, workArea.x + workArea.width - side)
+      const y = clamp(Math.round(centerY - side / 2), workArea.y, workArea.y + workArea.height - side)
+      layout = {
+        ...layout,
+        compact: true,
+        indicatorLeft: COMPACT_BALL_PADDING,
+        indicatorTop: COMPACT_BALL_PADDING,
+        anchorX: COMPACT_BALL_PADDING + size / 2,
+        barTop: 0,
+        panelTop: 0,
+        panelHeight: 0,
+        panelMaxHeight: 0,
+        bounds: { x, y, width: side, height: side },
+        anchorCenterX: x + COMPACT_BALL_PADDING + size / 2,
+      }
+    }
+    if (!this.compact && this.freeOrigin !== undefined) {
+      // Free placement: keep the mark under the pointer anywhere in the work area. The
+      // wide 620px stage may extend past a screen edge; the mark itself is always clamped
+      // on-screen and stays fully visible and draggable.
+      const size = layout.indicatorSize
+      const maxX = workArea.x + workArea.width - layout.bounds.width
+      const maxY = workArea.y + workArea.height - layout.bounds.height
+      const x = clamp(this.freeOrigin.x - layout.indicatorLeft, workArea.x, maxX)
+      const y = clamp(this.freeOrigin.y - layout.indicatorTop, workArea.y, maxY)
+      const indicatorLeft = clamp(this.freeOrigin.x - x, 0, layout.bounds.width - size)
+      const indicatorTop = clamp(this.freeOrigin.y - y, 0, layout.bounds.height - size)
+      layout = {
+        ...layout,
+        indicatorLeft,
+        indicatorTop,
+        anchorX: indicatorLeft + size / 2,
+        anchorCenterX: x + indicatorLeft + size / 2,
+        bounds: { ...layout.bounds, x, y },
+      }
+    }
+    if (this.edgeDock !== undefined) {
+      // Side-dock: one small tab flush with the left or right screen edge. Keep its
+      // vertical position near the dropped mark, clamped inside the work area.
+      const anchor = this.freeOrigin ?? {
+        x: layout.bounds.x + layout.indicatorLeft,
+        y: layout.bounds.y + layout.indicatorTop,
+      }
+      const width = EDGE_DOCK_WIDTH
+      const height = EDGE_DOCK_HEIGHT
+      const desiredCenterY = anchor.y + layout.indicatorSize / 2
+      const minY = workArea.y + COMPACT_BALL_PADDING
+      const maxY = workArea.y + workArea.height - height - COMPACT_BALL_PADDING
+      const y = clamp(Math.round(desiredCenterY - height / 2), minY, maxY)
+      const x = this.edgeDock === 'left' ? workArea.x : workArea.x + workArea.width - width
+      layout = {
+        ...layout,
+        edgeDock: this.edgeDock,
+        compact: false,
+        indicatorLeft: 0,
+        indicatorTop: 0,
+        anchorX: width / 2,
+        anchorCenterX: x + width / 2,
+        barTop: 0,
+        panelTop: 0,
+        panelHeight: 0,
+        panelMaxHeight: 0,
+        bounds: { x, y, width, height },
+      }
+    }
+    return layout
   }
 
   private placeDock(dock: DockSide, mode: LayoutMode, snap = false): IndicatorLayout {
@@ -349,22 +450,118 @@ export class FloatingPlacement {
     return this.placeDock(this.dock, this.mode)
   }
 
+  /** Curl into (or wake from) the compact floating-ball presentation. */
+  setCompact(compact: boolean): IndicatorLayout {
+    if (this.compact === compact) return this.current()
+    this.compact = compact
+    this.dragLayoutCache = undefined
+    const layout = this.layoutFor(this.dock, this.mode)
+    if (this.window.snapBounds) this.window.snapBounds(layout.bounds)
+    else this.window.setBounds(layout.bounds)
+    return layout
+  }
+
+  isCompact(): boolean {
+    return this.compact
+  }
+
+  isEdgeDocked(): boolean {
+    return this.edgeDock !== undefined
+  }
+
+  /** Quick tuck from the open dialog: collapse and shrink straight into the idle ball. */
+  tuck(): IndicatorLayout {
+    this.dropdownHeight = 0
+    this.mode = 'collapsed'
+    this.compact = true
+    this.dragLayoutCache = undefined
+    const layout = this.layoutFor(this.dock, 'collapsed')
+    if (this.window.snapBounds) this.window.snapBounds(layout.bounds)
+    else this.window.setBounds(layout.bounds)
+    return layout
+  }
+
+  /** Which side the side tab is attached to, if any (for persistence). */
+  edgeSide(): EdgeDockSide | undefined {
+    return this.edgeDock
+  }
+
+  /** Wake from idle-ball or side-tab rest; returns to the ordinary bar/dialog at the stored origin. */
+  wakeFromCompact(): IndicatorLayout {
+    const wasCompact = this.compact
+    const wasEdge = this.edgeDock !== undefined
+    if (!wasCompact && !wasEdge) return this.current()
+    this.compact = false
+    this.edgeDock = undefined
+    this.dragLayoutCache = undefined
+    const layout = this.layoutFor(this.dock, this.mode)
+    if (this.window.snapBounds) this.window.snapBounds(layout.bounds)
+    else this.window.setBounds(layout.bounds)
+    if (wasEdge) this.onDockChange?.(this.dock)
+    return layout
+  }
+
+  /** The persisted free anchor (mark top-left), if the user has dragged the bar. */
+  origin(): Point | undefined {
+    return this.freeOrigin === undefined ? undefined : { ...this.freeOrigin }
+  }
+
+  /** Restore a saved free anchor. Stale coordinates are clamped by layoutFor on use. */
+  restoreOrigin(origin: Point | undefined): IndicatorLayout {
+    this.freeOrigin = origin === undefined ? undefined : { x: origin.x, y: origin.y }
+    if (this.freeOrigin === undefined) return this.current()
+    const display = this.displayNow(this.freeOrigin)
+    const work = display.workArea
+    this.freeOrigin = {
+      x: clamp(this.freeOrigin.x, work.x, work.x + work.width - indicatorPixelsFor(this.size)),
+      y: clamp(this.freeOrigin.y, work.y, work.y + work.height - indicatorPixelsFor(this.size)),
+    }
+    const layout = this.layoutFor(this.dock, this.mode, this.freeOrigin)
+    this.window.setBounds(layout.bounds)
+    return layout
+  }
+
+  /** Restore a persisted side-tab dock after restoreOrigin supplied its vertical anchor. */
+  restoreEdgeDock(side: unknown): IndicatorLayout {
+    if (side !== 'left' && side !== 'right') return this.current()
+    this.edgeDock = side
+    this.dragLayoutCache = undefined
+    const layout = this.layoutFor(this.dock, this.mode)
+    this.window.setBounds(layout.bounds)
+    return layout
+  }
+
   /**
    * Enter/leave input mode. `height` (expanded only) is the measured dropdown height;
    * omitted keeps the current height while already expanded and resets to 0 on open.
    */
   setExpanded(expanded: boolean, height?: number): IndicatorLayout {
+    let leftEdge = false
+    if (this.edgeDock !== undefined) {
+      this.edgeDock = undefined
+      leftEdge = true
+      this.dragLayoutCache = undefined
+    }
+    const wasExpanded = this.mode === 'expanded'
     if (expanded) {
-      const wasExpanded = this.mode === 'expanded'
+      if (this.compact) this.compact = false
       if (!wasExpanded) this.dropdownHeight = 0
       if (typeof height === 'number' && Number.isFinite(height)) {
         const display = this.displayNow()
         this.dropdownHeight = panelHeightFor(display.workArea, indicatorPixelsFor(this.size), height)
       }
-      return this.placeDock(this.dock, 'expanded')
+      // A compact-ball expansion is choreographed entirely in the renderer now:
+      // the window snaps to its final (transparent) stage at once and the whale grows
+      // with a single WAAPI scale around its centre. Cross-engine native-window +
+      // CSS width/left transitions caused a visible wobble during the grow phase.
+      const layout = this.placeDock(this.dock, 'expanded', leftEdge)
+      if (leftEdge) this.onDockChange?.(this.dock)
+      return layout
     }
     this.dropdownHeight = 0
-    return this.placeDock(this.dock, 'collapsed')
+    const layout = this.placeDock(this.dock, 'collapsed', wasExpanded)
+    if (leftEdge) this.onDockChange?.(this.dock)
+    return layout
   }
 
   /** Hover no longer reshapes the window; the capsule is always present inside the collapsed layout. */
@@ -374,6 +571,7 @@ export class FloatingPlacement {
 
   /** Restore a persisted dock (startup) without treating it as a user drag. */
   restoreDock(dock: unknown): IndicatorLayout {
+    this.freeOrigin = undefined
     return this.placeDock(normalizeDock(dock), this.mode)
   }
 
@@ -381,6 +579,7 @@ export class FloatingPlacement {
   setDock(dock: unknown): IndicatorLayout {
     const next = normalizeDock(dock)
     const changed = next !== this.dock
+    this.freeOrigin = undefined
     const layout = this.placeDock(next, this.mode)
     if (changed) this.onDockChange?.(next)
     return layout
@@ -401,34 +600,23 @@ export class FloatingPlacement {
     this.dragging = this.grab !== undefined
   }
 
-  /** Follow the cursor horizontally; window edges clamp while the mark keeps tracking the pointer. */
+  /** Follow the cursor anywhere in the display work area. No dock snapping on release. */
   dragTo(cursor: Point, _canDock = true): IndicatorLayout {
     if (!this.dragging || this.grab === undefined) return this.current()
-    const base = this.layoutFor(this.dock, this.mode)
-    const workArea = this.displayNow().workArea
-    const logoSize = base.indicatorSize
-    const width = base.bounds.width
-    const height = base.bounds.height
-    const minLogoLeft = workArea.x
-    const maxLogoLeft = workArea.x + workArea.width - logoSize
-    const logoLeft = clamp(Math.round(cursor.x - this.grab.x), minLogoLeft, maxLogoLeft)
-    const minWinX = workArea.x
-    const maxWinX = Math.max(minWinX, workArea.x + workArea.width - width)
-    const winX = clamp(Math.round(logoLeft - base.indicatorLeft), minWinX, maxWinX)
-    const indicatorLeft = logoLeft - winX
-    const layout: IndicatorLayout = {
-      ...base,
-      indicatorLeft,
-      anchorX: indicatorLeft + logoSize / 2,
-      bounds: { x: winX, y: workArea.y, width, height },
-      anchorCenterX: winX + indicatorLeft + logoSize / 2,
+    this.edgeDock = undefined
+    const logoSize = indicatorPixelsFor(this.size)
+    const workArea = this.displayNow(cursor).workArea
+    this.freeOrigin = {
+      x: clamp(Math.round(cursor.x - this.grab.x), workArea.x, workArea.x + workArea.width - logoSize),
+      y: clamp(Math.round(cursor.y - this.grab.y), workArea.y, workArea.y + workArea.height - logoSize),
     }
+    const layout = this.layoutFor(this.dock, this.mode, this.freeOrigin)
     this.dragLayoutCache = layout
     this.window.setBounds(layout.bounds)
     return layout
   }
 
-  /** Release: snap to the left/center/right dock by the released mark center, persist a change. */
+  /** Release: keep the free position in both axes, then let the caller persist it. */
   async endDrag(cursor: Point, _canDock = true): Promise<IndicatorLayout> {
     const grab = this.grab
     const dragging = this.dragging
@@ -436,15 +624,23 @@ export class FloatingPlacement {
     this.dragging = false
     this.dragLayoutCache = undefined
     if (grab === undefined || !dragging) return this.current()
-    const display = this.displayNow()
+    const display = this.displayNow(cursor)
     const work = display.workArea
     const logoSize = indicatorPixelsFor(this.size)
-    const maxLogoLeft = work.x + work.width - logoSize
-    const releasedLeft = clamp(Math.round(cursor.x - grab.x), work.x, maxLogoLeft)
-    const dock = dockFromCenter(releasedLeft + logoSize / 2, work)
-    const changed = dock !== this.dock
-    const layout = this.placeDock(dock, this.mode, true)
-    if (changed) this.onDockChange?.(dock)
+    const released = this.freeOrigin ?? {
+      x: clamp(Math.round(cursor.x - grab.x), work.x, work.x + work.width - logoSize),
+      y: clamp(Math.round(cursor.y - grab.y), work.y, work.y + work.height - logoSize),
+    }
+    this.freeOrigin = released
+    const nearLeft = released.x <= work.x + EDGE_DOCK_TRIGGER
+    const nearRight = released.x + logoSize >= work.x + work.width - EDGE_DOCK_TRIGGER
+    const edge: EdgeDockSide | undefined = nearLeft ? 'left' : nearRight ? 'right' : undefined
+    this.edgeDock = edge
+    this.dock = edge ?? dockFromCenter(released.x + logoSize / 2, work)
+    this.dragLayoutCache = undefined
+    const layout = this.layoutFor(this.dock, this.mode, released)
+    this.window.setBounds(layout.bounds)
+    this.onDockChange?.(this.dock)
     return layout
   }
 

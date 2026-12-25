@@ -29,6 +29,7 @@ export const SKYDIVE_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'guide_annotate',
   'pwsh',
   'sky_batch',
+  'sky_voice_report',
   'web_fetch',
   'web_search',
 ])

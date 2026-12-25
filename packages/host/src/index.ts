@@ -77,6 +77,12 @@ export function apply(ctx: SkydiveContext, config: { autoStart?: boolean; defaul
     connected: () => runtime.connected(),
     defaultDurationMs: () => runtime.defaultAnnotationDurationMs(),
   })
+  // 语音汇报：模型通过 sky_voice_report 提交一小段口语进展，host 用现有 TTS 播报。
+  // 文字正文不受影响，语音汇报也不写进会话文字。
+  ctx.provide('skydiveVoiceReport', {
+    enabled: () => runtime.voiceReportEnabled(),
+    report: (text: string) => runtime.voiceReport(text),
+  })
   // Warm the unpicked-track fallback before anything reads a model, so the settings page
   // shows what a session would use even when the ball never starts.
   void runtime.refreshModelDefaults()

@@ -6,13 +6,14 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { registerGuideAnnotate } from './guide.ts'
+import { registerVoiceReport } from './voice-report.ts'
 import type {} from '@deepseek-ai/dsh-tools'
 
 /** Cordis plugin name. */
 export const name = 'tool-guide-annotate'
 
 /** The tool layer is the only required service. */
-export const inject = ['tools']
+export const inject = ['tools', 'systemPrompt']
 
 /**
  * Register `guide_annotate` in this preset's tool layer.
@@ -20,4 +21,7 @@ export const inject = ['tools']
  */
 export function apply(ctx: Context): void {
   registerGuideAnnotate(ctx)
+  // Local addition: the Skydive preset mounts this thin guide row rather than
+  // `tool-computer-use`, so the spoken progress-report tool must ride along here.
+  registerVoiceReport(ctx)
 }

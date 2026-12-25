@@ -894,6 +894,16 @@ export class SkydiveRuntime {
     return this.store.annotationDurationMs()
   }
 
+  /** Whether the "语音汇报" switch is on (requires the voice chat master switch as well). */
+  voiceReportEnabled(): boolean {
+    return this.store.voice().voiceEnabled === true && this.store.voice().reportEnabled === true
+  }
+
+  /** Speak a short conversational progress report chosen by the model, separate from the written reply. */
+  voiceReport(text: string): { spoken: boolean, enabled: boolean, message: string } {
+    return this.voice.speakReport(text)
+  }
+
   /**
    * Broadcast one guidance annotation batch to every connected helper.
    * A missing helper is reported in the result so the tool can tell the model plainly.
@@ -2872,6 +2882,39 @@ export class SkydiveRuntime {
     if (record.type === 'overlay-ack' && typeof record.id === 'string') {
       this.overlayWaiters.get(record.id)?.()
       this.overlayWaiters.delete(record.id)
+      return
+    }
+    if (record.type === 'voice-settings-get' && typeof record.requestId === 'string') {
+      this.send(socket, {
+        type: 'voice-settings-result',
+        requestId: record.requestId,
+        ok: true,
+        voice: this.store.voice(),
+        voiceModels: this.voiceModels(),
+        voiceMic: this.voiceMic(),
+      })
+      return
+    }
+    if (record.type === 'voice-settings-save' && typeof record.requestId === 'string') {
+      try {
+        const saved = this.store.setVoice(record.value)
+        this.applyVoiceSettings()
+        this.send(socket, {
+          type: 'voice-settings-result',
+          requestId: record.requestId,
+          ok: true,
+          voice: saved,
+          voiceModels: this.voiceModels(),
+          voiceMic: this.voiceMic(),
+        })
+      } catch (error) {
+        this.send(socket, {
+          type: 'voice-settings-result',
+          requestId: record.requestId,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
       return
     }
     if (record.type === 'selection-action' && typeof record.action === 'string') {

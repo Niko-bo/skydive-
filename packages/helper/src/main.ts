@@ -6,14 +6,16 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, scre
 import { request as httpRequest } from 'node:http'
 import { createConnection, type Socket } from 'node:net'
 import { join } from 'node:path'
+import { existsSync, statSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { MAX_AVATAR_RESPONSE_BYTES, readAvatarChoice, type AvatarChoice } from './avatar.ts'
 import { collectChromeWindowIds, type NativeHandleWindow } from './chrome-windows.ts'
-import { DOCK_STORE_NAME, readStoredDock, writeStoredDock } from './dock-store.ts'
+import { DOCK_STORE_NAME, readStoredDock, readStoredEdgeDock, readStoredOrigin, writeStoredDock } from './dock-store.ts'
 import {
   collapsedLayout,
   easeOutCubic,
   FloatingPlacement,
+  IDLE_BALL_AFTER_MS,
   initialWindowBounds,
   normalizeAnnotationDurationMs,
   normalizeIndicatorSize,
@@ -136,6 +138,10 @@ if (process.platform === 'darwin') app.setActivationPolicy?.('accessory')
 let win: BrowserWindow | undefined
 /** The interconnect window. Unlike the ball it is an ordinary framed, resizable window. */
 let meshWin: BrowserWindow | undefined
+/** Local voice settings window opened by the gear in the composer. */
+let voiceSettingsWin: BrowserWindow | undefined
+const voiceSettingsWaiters = new Map<string, (reply: Record<string, unknown>) => void>()
+let voiceSettingsSeq = 0
 /** Session to select once the interconnect page can take it (bookmark click). */
 /**
  * A pending instruction for the Mesh window: either a bookmark target (open
@@ -190,6 +196,43 @@ let lastAgentItems: unknown[] = []
  */
 let lastPinned: boolean | undefined
 
+/** Host task state, used to decide when it is safe to curl up into the floating ball. */
+let taskRunning = false
+let questionPending = false
+let approvalPending = false
+let idleCollapseTimer: ReturnType<typeof setTimeout> | undefined
+
+function armIdleCollapse(delay = IDLE_BALL_AFTER_MS): void {
+  if (idleCollapseTimer !== undefined) clearTimeout(idleCollapseTimer)
+  idleCollapseTimer = setTimeout(() => {
+    idleCollapseTimer = undefined
+    if (!placement || !win || win.isDestroyed()) return
+    if (taskRunning || questionPending || approvalPending) {
+      armIdleCollapse()
+      return
+    }
+    if (placement.isCompact()) return
+    const layout = placement.setCompact(true)
+    win.webContents.send('skydive:expand-state', layout)
+  }, delay)
+  idleCollapseTimer.unref?.()
+}
+
+/** User interaction: postpone the quiet-time shrink without disturbing a drag of the compact ball. */
+function touchActivity(): void {
+  if (taskRunning || questionPending || approvalPending) return
+  armIdleCollapse()
+}
+
+/** Real activity (new turn, question, prompt, wake) also expands a curled-up ball. */
+function wakeFromCompact(): void {
+  if (placement && (placement.isCompact() || placement.isEdgeDocked())) {
+    const layout = placement.wakeFromCompact()
+    if (win && !win.isDestroyed()) win.webContents.send('skydive:expand-state', layout)
+  }
+  armIdleCollapse()
+}
+
 app.on('before-quit', () => {
   quitting = true
   cancelPlacementSnap?.()
@@ -233,6 +276,13 @@ function animatedPlacementWindow(target: BrowserWindow) {
         if (progress >= 1) {
           cancel()
           target.setBounds(bounds)
+          // The last resize frame can land just before the tween's final size. Re-send
+          // the settled layout so the renderer republishes exact hit regions for the
+          // compact ball after its morph; otherwise the stationary cursor could miss
+          // the whale and leave the window click-through after quick-tuck.
+          if (!target.isDestroyed() && placement) {
+            target.webContents.send('skydive:expand-state', placement.current())
+          }
           return
         }
         const eased = easeOutCubic(progress)
@@ -285,9 +335,15 @@ void app.whenReady().then(async () => {
     const display = screen.getDisplayNearestPoint({ x: Math.round(point.x), y: Math.round(point.y) })
     return { bounds: display.bounds, workArea: display.workArea }
   }, (dock) => {
-    if (dockFile) writeStoredDock(dockFile, dock)
+    if (dockFile) writeStoredDock(dockFile, dock, placement?.origin(), placement?.edgeSide())
   })
-  if (dockFile) placement.restoreDock(readStoredDock(dockFile))
+  if (dockFile) {
+    placement.restoreDock(readStoredDock(dockFile))
+    const origin = readStoredOrigin(dockFile)
+    if (origin !== undefined) placement.restoreOrigin(origin)
+    const edge = readStoredEdgeDock(dockFile)
+    if (edge !== undefined) placement.restoreEdgeDock(edge)
+  }
   if (chrome.indicatorSize !== 48) placement.setIndicatorSize(chrome.indicatorSize)
   win.webContents.on('did-finish-load', () => {
     if (win && !win.isVisible()) win.showInactive()
@@ -306,6 +362,7 @@ void app.whenReady().then(async () => {
   nativeTheme.on('updated', () => { pushAppearance() })
   applyAppearance()
   await win.loadFile(fileURLToPath(new URL('../assets/floating.html', import.meta.url)))
+  armIdleCollapse()
   connect(0)
 })
 
@@ -314,10 +371,23 @@ ipcMain.handle('skydive:expand', (event, expanded, height) => {
     return currentLayout()
   }
   const next = placement.setExpanded(expanded, typeof height === 'number' && Number.isFinite(height) ? height : undefined)
+  wakeFromCompact()
   if (win && !win.isDestroyed()) {
     win.setFocusable(next.expanded)
     if (next.expanded && win.isVisible()) win.focus()
   }
+  return next
+})
+
+// Second click on the whale while the dialog is open: collapse the dialog and shrink
+// straight into the compact floating ball (same shape as the idle ball).
+ipcMain.handle('skydive:quick-tuck', (event) => {
+  if (!fromBall(event) || !placement) return currentLayout()
+  const next = placement.tuck()
+  // Keep the window focusable here: it is already the focused window from the click
+  // that opened the dialog, and the very next click may be the reopen click on the
+  // compact ball. (The idle compact path still turns focusability off separately.)
+  armIdleCollapse()
   return next
 })
 
@@ -345,16 +415,19 @@ ipcMain.on('skydive:drag-press', (event) => {
   if (!fromBall(event) || !placement) return
   cancelPlacementSnap?.()
   placement.press(cursorPoint())
+  touchActivity()
 })
 
 ipcMain.on('skydive:drag-begin', (event) => {
   if (!fromBall(event) || !placement) return
   placement.beginDrag()
+  touchActivity()
 })
 
 ipcMain.on('skydive:drag-move', (event, _canDock) => {
   if (!fromBall(event) || !placement) return
   const layout = placement.dragTo(cursorPoint())
+  touchActivity()
   // While dragging, the renderer's CSS transition is off. Streaming the changed
   // stage-relative left/anchor keeps the mark under the cursor even after the stage
   // clamps against a display edge, and lets the expanded bar travel with it.
@@ -428,6 +501,7 @@ ipcMain.handle('skydive:drag-end', async (event, _canDock) => {
   if (!fromBall(event) || !placement) return currentLayout()
   const cursor = cursorPoint()
   const result = await placement.endDrag(cursor)
+  touchActivity()
   logMoveDiagnostics(cursor, result)
   return result
 })
@@ -444,6 +518,7 @@ ipcMain.handle('skydive:unsnap', async (event) => {
 
 ipcMain.on('skydive:prompt', (event, text, lassoId) => {
   if (!fromBall(event)) return
+  wakeFromCompact()
   write({
     type: 'prompt',
     text,
@@ -528,6 +603,7 @@ ipcMain.on('skydive:minimize-widget', (event) => {
 // with a voice-mode broadcast, so the page only ever follows voice-mode.
 ipcMain.on('skydive:toggle-voice', (event) => {
   if (!fromBall(event)) return
+  touchActivity()
   write({ type: 'voice-toggle' })
 })
 
@@ -539,11 +615,13 @@ ipcMain.on('skydive:annotation-clear', (event) => {
 ipcMain.on('skydive:pinned', (event, pinned) => {
   if (!fromBall(event)) return
   lastPinned = pinned === true
+  touchActivity()
   write({ type: 'pinned', pinned: lastPinned })
 })
 
 ipcMain.on('skydive:activity', (event) => {
   if (!fromBall(event)) return
+  wakeFromCompact()
   write({ type: 'activity' })
 })
 
@@ -805,6 +883,14 @@ function deliver(message: unknown): void {
   if (overlays?.deliver(message)) return
   if (typeof message !== 'object' || message === null || !win) return
   const record = message as { type?: unknown }
+  if (record.type === 'voice-settings-result' && typeof (record as { requestId?: unknown }).requestId === 'string') {
+    const waiter = voiceSettingsWaiters.get((record as { requestId: string }).requestId)
+    if (waiter !== undefined) {
+      voiceSettingsWaiters.delete((record as { requestId: string }).requestId)
+      waiter(record as Record<string, unknown>)
+    }
+    return
+  }
   if (record.type === 'open-mesh') {
     openMeshWindow(readMeshOpenTarget(record as Record<string, unknown>))
     return
@@ -822,6 +908,9 @@ function deliver(message: unknown): void {
     return
   }
   if (record.type === 'turn') {
+    taskRunning = (record as { running?: unknown }).running === true
+    if (taskRunning) wakeFromCompact()
+    else armIdleCollapse()
     // A turn starting while the lasso frame is still open would let the agent capture
     // this chrome; close it first. Sending is already past the frame at this point.
     if ((record as { running?: unknown }).running === true) overlays?.lassoCancel()
@@ -843,10 +932,14 @@ function deliver(message: unknown): void {
     return
   }
   if (record.type === 'question') {
+    questionPending = true
+    wakeFromCompact()
     win.webContents.send('skydive:question', message)
     return
   }
   if (record.type === 'question-clear') {
+    questionPending = false
+    armIdleCollapse()
     win.webContents.send('skydive:question-clear', (record as { id?: unknown }).id)
     return
   }
@@ -855,10 +948,14 @@ function deliver(message: unknown): void {
     return
   }
   if (record.type === 'approval') {
+    approvalPending = true
+    wakeFromCompact()
     win.webContents.send('skydive:approval', message)
     return
   }
   if (record.type === 'approval-clear') {
+    approvalPending = false
+    armIdleCollapse()
     win.webContents.send('skydive:approval-clear', (record as { id?: unknown }).id)
     return
   }
@@ -881,19 +978,26 @@ function deliver(message: unknown): void {
     return
   }
   if (record.type === 'reset') {
+    questionPending = false
+    approvalPending = false
+    armIdleCollapse()
     win.webContents.send('skydive:reset')
     return
   }
   if (record.type === 'widget-visibility') {
     // Ctrl+Space: show ⇄ minimize. Hiding is not stopping: the voice child belongs to
     // the host and this helper keeps its socket, preload and page alive while hidden.
-    if ((record as { action?: unknown }).action === 'toggle') toggleWidgetVisibility()
+    if ((record as { action?: unknown }).action === 'toggle') {
+      toggleWidgetVisibility()
+      wakeFromCompact()
+    }
     return
   }
   if (record.type === 'typing-toggle') {
     // Ctrl+D (Voice ⇄ Typing): restore a minimized widget without stealing focus before
     // the page expands and focuses its input, so the switch is visible from the hidden state.
     if (!win.isDestroyed() && !win.isVisible()) win.showInactive()
+    wakeFromCompact()
     win.webContents.send('skydive:typing-toggle')
     return
   }
@@ -1031,6 +1135,137 @@ function write(message: unknown): void {
   if (!live) return
   live.write(`${JSON.stringify(message)}\n`)
 }
+
+/** Ask the host for the current voice settings and wait for its reply on the same socket. */
+function askVoiceSettings(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    if (!live) {
+      reject(new Error('Skydive 语音服务尚未连接'))
+      return
+    }
+    const requestId = `voice-settings-${Date.now()}-${++voiceSettingsSeq}`
+    const timer = setTimeout(() => {
+      voiceSettingsWaiters.delete(requestId)
+      reject(new Error('语音设置服务响应超时'))
+    }, 15_000)
+    voiceSettingsWaiters.set(requestId, (reply) => {
+      clearTimeout(timer)
+      if (reply.ok === true) resolve(reply)
+      else reject(new Error(typeof reply.error === 'string' ? reply.error : '语音设置保存失败'))
+    })
+    try {
+      write({ ...message, requestId })
+    } catch (error) {
+      clearTimeout(timer)
+      voiceSettingsWaiters.delete(requestId)
+      reject(error)
+    }
+  })
+}
+
+function voiceprintFile(): string {
+  return join(app.getPath?.('userData') ?? process.env.TEMP ?? '.', 'voiceprint-sample.webm')
+}
+
+function fromVoiceSettings(event: unknown): boolean {
+  if (voiceSettingsWin === undefined || voiceSettingsWin.isDestroyed()) return false
+  return (event as { sender?: BrowserWindow['webContents'] }).sender === voiceSettingsWin.webContents
+}
+
+/** Open the standalone Chinese voice settings page. One instance; a second gear click focuses it. */
+function openVoiceSettingsWindow(): void {
+  if (voiceSettingsWin !== undefined && !voiceSettingsWin.isDestroyed()) {
+    if (!voiceSettingsWin.isVisible()) voiceSettingsWin.show()
+    voiceSettingsWin.focus()
+    return
+  }
+  const created = new BrowserWindow({
+    title: uiLanguage() === 'zh' ? 'Skydive 语音设置' : 'Skydive voice settings',
+    width: 940,
+    height: 820,
+    minWidth: 760,
+    minHeight: 640,
+    frame: true,
+    transparent: false,
+    resizable: true,
+    show: false,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#171d2c' : '#f4f8ff',
+    webPreferences: {
+      preload: fileURLToPath(new URL('../preload.cjs', import.meta.url)),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+  voiceSettingsWin = created
+  const settingsSession = created.webContents.session
+  // The ball/session-wide deny handler is replaced here so only this local page may use
+  // the microphone for the voiceprint enrollment recording.
+  settingsSession.setPermissionRequestHandler((contents, permission, callback) => {
+    callback(voiceSettingsWin?.webContents === contents && (permission === 'media' || permission === 'microphone' || permission === 'audioCapture'))
+  })
+  created.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  created.webContents.on('will-navigate', (event) => event.preventDefault())
+  created.once('ready-to-show', () => {
+    created.show()
+    created.focus()
+    // DSH's main window can already own the foreground. Raise this window explicitly
+    // on first open, then return to the normal z-order so the user can put it behind.
+    created.setAlwaysOnTop(true)
+    created.setAlwaysOnTop(false)
+    ;(created as unknown as { moveTop?: () => void }).moveTop?.()
+    created.focus()
+  })
+  created.on('closed', () => {
+    if (voiceSettingsWin === created) voiceSettingsWin = undefined
+    // Restore the denial for any subsequent helper window.
+    // Do not touch created.webContents here: it is already destroyed in 'closed'.
+    settingsSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  })
+  void created.loadFile(fileURLToPath(new URL('../assets/voice-settings.html', import.meta.url)))
+}
+
+ipcMain.on('skydive:open-voice-settings-window', (event) => {
+  if (fromBall(event)) openVoiceSettingsWindow()
+})
+ipcMain.handle('skydive:voice-settings-get', async (event) => {
+  if (!fromVoiceSettings(event)) throw new Error('not the settings window')
+  return askVoiceSettings({ type: 'voice-settings-get' })
+})
+ipcMain.handle('skydive:voice-settings-save', async (event, value) => {
+  if (!fromVoiceSettings(event)) throw new Error('not the settings window')
+  return askVoiceSettings({ type: 'voice-settings-save', value })
+})
+ipcMain.handle('skydive:voice-settings-choose-audio', async (event) => {
+  if (!fromVoiceSettings(event) || voiceSettingsWin === undefined) return undefined
+  const picker = dialog as unknown as {
+    showOpenDialog?: (window: BrowserWindow, options: Record<string, unknown>) => Promise<{ canceled: boolean, filePaths: string[] }>
+  }
+  if (typeof picker.showOpenDialog !== 'function') return undefined
+  const picked = await picker.showOpenDialog(voiceSettingsWin, {
+    title: uiLanguage() === 'zh' ? '选择音色参考音频' : 'Choose voice reference audio',
+    properties: ['openFile'],
+    filters: [{ name: 'Audio', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] }],
+  })
+  return picked.canceled ? undefined : picked.filePaths[0]
+})
+ipcMain.handle('skydive:voice-settings-save-voiceprint', async (event, data) => {
+  if (!fromVoiceSettings(event)) throw new Error('not the settings window')
+  if (!(data instanceof Uint8Array) && !Buffer.isBuffer(data) && !(data instanceof ArrayBuffer)) throw new Error('invalid voiceprint data')
+  const buffer = Buffer.from(data as ArrayBuffer)
+  if (buffer.byteLength < 1024 || buffer.byteLength > 20 * 1024 * 1024) throw new Error('voiceprint sample too large or empty')
+  writeFileSync(voiceprintFile(), buffer)
+  return { saved: true, bytes: buffer.byteLength }
+})
+ipcMain.handle('skydive:voice-settings-voiceprint-info', async (event) => {
+  if (!fromVoiceSettings(event)) return { exists: false, bytes: 0 }
+  try {
+    const stat = statSync(voiceprintFile())
+    return { exists: existsSync(voiceprintFile()) && stat.size > 0, bytes: stat.size }
+  } catch {
+    return { exists: false, bytes: 0 }
+  }
+})
 
 /** Minimize the widget: hide the window, keeping the process, socket, and voice alive. */
 function hideWidget(): void {

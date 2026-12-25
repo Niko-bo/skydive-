@@ -14,6 +14,19 @@ import { clampTtsVolume, DEFAULT_TTS_VOLUME } from './volume.ts'
 
 export type TtsBackend = 'local' | 'qwen'
 
+/** One local zero-shot voice profile served by an OpenAI-compatible GPT-SoVITS HTTP service. */
+export interface TimbreProfile {
+  id: string
+  name: string
+  /** Local reference recording chosen by the user; sent only to the configured local service. */
+  refAudioPath: string
+  /** Optional text spoken in the reference recording. */
+  promptText: string
+  promptLang: 'zh' | 'en' | 'ja' | 'ko' | 'yue' | 'auto'
+  /** Local GPT-SoVITS HTTP endpoint, for example http://127.0.0.1:9880/tts. */
+  apiUrl: string
+}
+
 export interface VoiceSettings {
   /**
    * Master switch. Off means wake, voice input, and TTS do not run, whatever the three
@@ -52,8 +65,21 @@ export interface VoiceSettings {
   /** Spoken after dismiss. Empty means silence. */
   dismissReply: string
   ttsEnabled: boolean
+  /**
+   * 语音汇报：干活过程中让模型用口语向用户汇报进展/想法（独立于正文文字）。
+   * 这是本地自定义开关；仍受 voiceEnabled、ttsEnabled 与语音模型就绪状态约束。
+   */
+  reportEnabled: boolean
   /** 播报用本地模型还是千问。出厂本地。 */
   ttsBackend: TtsBackend
+  /** Local voice timbres loaded from reference audio (GPT-SoVITS zero-shot). Empty means built-in. */
+  timbreModels: TimbreProfile[]
+  /** Selected local timbre id. Empty means the built-in local Matcha voice. */
+  activeTimbreId: string
+  /** User asked to guard wake/voice input with their voiceprint. Recording is local. */
+  voiceprintEnabled: boolean
+  /** A voiceprint sample was enrolled (recognition is not yet wired in this build). */
+  voiceprintEnrolled: boolean
   /** 手填的阿里云百炼 Key。空字符串表示没填；前后空白不算已填。 */
   qwenApiKey: string
   /** 千问音色，存 voice 原文（区分大小写，内部空格保留）。出厂 Cherry。 */
@@ -87,7 +113,12 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   dismissPhrases: ['你退下吧', '退下吧', '退一下吧'],
   dismissReply: '好的，再见',
   ttsEnabled: true,
+  reportEnabled: false,
   ttsBackend: 'local',
+  timbreModels: [],
+  activeTimbreId: '',
+  voiceprintEnabled: false,
+  voiceprintEnrolled: false,
   qwenApiKey: '',
   qwenVoice: DEFAULT_QWEN_VOICE,
   qwenSpeed: DEFAULT_QWEN_SPEED,
@@ -128,6 +159,10 @@ export interface ParseVoiceOptions {
 export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = {}): VoiceSettings {
   const item = record(value)
   if (item === undefined) return clone(DEFAULT_VOICE_SETTINGS)
+  const timbles = timbreProfiles(item.timbreModels)
+  const activeTimbreId = typeof item.activeTimbreId === 'string' && timbles.some(entry => entry.id === item.activeTimbreId)
+    ? item.activeTimbreId
+    : ''
   return {
     voiceEnabled: flag(item.voiceEnabled, options.legacyMaster === true),
     continuous: flag(item.continuous, DEFAULT_VOICE_SETTINGS.continuous),
@@ -143,7 +178,12 @@ export function parseVoiceSettings(value: unknown, options: ParseVoiceOptions = 
     dismissPhrases: phrases(item.dismissPhrases, DEFAULT_VOICE_SETTINGS.dismissPhrases),
     dismissReply: text(item.dismissReply, DEFAULT_VOICE_SETTINGS.dismissReply, REPLY_CHARS),
     ttsEnabled: flag(item.ttsEnabled, DEFAULT_VOICE_SETTINGS.ttsEnabled),
+    reportEnabled: flag(item.reportEnabled, DEFAULT_VOICE_SETTINGS.reportEnabled),
     ttsBackend: item.ttsBackend === 'qwen' ? 'qwen' : 'local',
+    timbreModels: timbles,
+    activeTimbreId,
+    voiceprintEnabled: flag(item.voiceprintEnabled, DEFAULT_VOICE_SETTINGS.voiceprintEnabled),
+    voiceprintEnrolled: flag(item.voiceprintEnrolled, DEFAULT_VOICE_SETTINGS.voiceprintEnrolled),
     qwenApiKey: secret(item.qwenApiKey),
     qwenVoice: voiceName(item.qwenVoice),
     qwenSpeed: typeof item.qwenSpeed === 'number' ? clampQwenSpeed(item.qwenSpeed) : DEFAULT_QWEN_SPEED,
@@ -159,6 +199,7 @@ function clone(settings: VoiceSettings): VoiceSettings {
     ...settings,
     wakeWords: [...settings.wakeWords],
     dismissPhrases: [...settings.dismissPhrases],
+    timbreModels: settings.timbreModels.map(entry => ({ ...entry })),
   }
 }
 
@@ -197,6 +238,35 @@ function phrases(value: unknown, fallback: readonly string[]): string[] {
     if (!trimmed || next.includes(trimmed)) continue
     next.push(trimmed)
     if (next.length >= PHRASE_LIMIT) break
+  }
+  return next
+}
+
+/** Keep only well-formed local timbre profiles; nothing here can run a command or make a request by itself. */
+function timbreProfiles(value: unknown): TimbreProfile[] {
+  if (!Array.isArray(value)) return []
+  const next: TimbreProfile[] = []
+  const ids = new Set<string>()
+  for (const raw of value) {
+    const item = record(raw)
+    if (item === undefined) continue
+    const id = typeof item.id === 'string' ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) : ''
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 60) : ''
+    const refAudioPath = typeof item.refAudioPath === 'string' ? item.refAudioPath.trim().slice(0, 1000) : ''
+    if (!id || !name || !refAudioPath || ids.has(id) || next.length >= 16) continue
+    const promptLang = item.promptLang === 'en' || item.promptLang === 'ja' || item.promptLang === 'ko'
+      || item.promptLang === 'yue' || item.promptLang === 'auto' ? item.promptLang : 'zh'
+    let apiUrl = 'http://127.0.0.1:9880/tts'
+    if (typeof item.apiUrl === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/[^\s]*)?$/.test(item.apiUrl.trim())) apiUrl = item.apiUrl.trim()
+    ids.add(id)
+    next.push({
+      id,
+      name,
+      refAudioPath,
+      promptText: typeof item.promptText === 'string' ? item.promptText.trim().slice(0, 600) : '',
+      promptLang,
+      apiUrl,
+    })
   }
   return next
 }

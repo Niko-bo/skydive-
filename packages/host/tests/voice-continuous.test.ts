@@ -693,7 +693,12 @@ describe('continuous voice conversation', () => {
     h.child.emit({ type: 'utterance', text: '打开设置', mode: 'command' })
     assert.deepEqual(h.heard, [], 'legacy command mode still goes through voice-prompt instead of auto-send')
     assert.equal(h.page.some((message) => message.type === 'voice-prompt' && message.text === '打开设置'), true)
-    // The mic/waveform toggle is a continuous-voice control: legacy rules stay untouched.
+    // A pinned ball in wake-word mode is listening for commands, so the mic button
+    // pauses that command column ("typing") and a second click resumes it without
+    // requiring the wake word again. Unpinning returns to the wake-only column.
+    h.voice.toggleVoice()
+    assert.equal(h.voice.isPaused(), true)
+    assert.equal(h.voice.listenMode(), 'off')
     h.voice.toggleVoice()
     assert.equal(h.voice.isPaused(), false)
     assert.equal(h.voice.listenMode(), 'command')
@@ -775,7 +780,7 @@ describe('voice lifecycle wiring in skydive and helper', () => {
     const dismiss = /private dismiss\(\): void \{([\s\S]*?)\n  \}\n/.exec(hostVoice)
     assert.ok(dismiss)
     assert.equal(/paused\s*=/.test(dismiss[1] ?? ''), false, 'dismiss only stops the turn/speech and does not mute listening')
-    assert.match(hostVoice, /toggleVoice\(\): void \{[\s\S]*?if \(!this\.continuousOn\(\)\) return\n\s+this\.paused = !this\.paused/)
+    assert.match(hostVoice, /toggleVoice\(\): void \{[\s\S]*?if \(!this\.continuousOn\(\) && !\(this\.pinned && this\.commandEnabled\(\)\)\) return\n\s+this\.paused = !this\.paused/)
     assert.match(hostVoice, /pressTypingHotkey\(\): void \{[\s\S]*?this\.options\.send\(\{ type: 'typing-toggle' \}\)/)
     const typingStatus = /private onTypingStatus\(status: VoiceHotkeyStatus\): void \{([\s\S]*?)\n  \}\n/.exec(hostVoice)
     assert.ok(typingStatus)
@@ -794,8 +799,8 @@ describe('voice lifecycle wiring in skydive and helper', () => {
 
   it('helper main and preload carry widget-visibility, minimize-widget, voice-toggle and typing-toggle under the agreed names', () => {
     assert.match(helperMain, /ipcMain\.on\('skydive:minimize-widget', \(event\) => \{\n\s+if \(!fromBall\(event\)\) return\n\s+hideWidget\(\)\n\}\)/)
-    assert.match(helperMain, /ipcMain\.on\('skydive:toggle-voice', \(event\) => \{\n\s+if \(!fromBall\(event\)\) return\n\s+write\(\{ type: 'voice-toggle' \}\)\n\}\)/)
-    assert.match(helperMain, /if \(record\.type === 'widget-visibility'\) \{[\s\S]*?action === 'toggle'\) toggleWidgetVisibility\(\)/)
+    assert.match(helperMain, /ipcMain\.on\('skydive:toggle-voice', \(event\) => \{\n\s+if \(!fromBall\(event\)\) return\n(?:\s+[^\n]+\n)*?\s+write\(\{ type: 'voice-toggle' \}\)\n\}\)/)
+    assert.match(helperMain, /if \(record\.type === 'widget-visibility'\) \{[\s\S]*?action === 'toggle'\) \{\n\s+toggleWidgetVisibility\(\)/)
     assert.match(helperMain, /if \(record\.type === 'typing-toggle'\) \{[\s\S]*?win\.webContents\.send\('skydive:typing-toggle'\)/)
     assert.match(helperMain, /function hideWidget\(\): void \{[\s\S]*?win\.hide\(\)/)
     assert.match(helperMain, /function toggleWidgetVisibility\(\): void \{[\s\S]*?win\.isVisible\(\)\) win\.hide\(\)[\s\S]{0,220}win\.showInactive\(\)/)

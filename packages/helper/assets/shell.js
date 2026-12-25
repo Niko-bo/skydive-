@@ -382,6 +382,11 @@ function main() {
   applyStaticText()
 
   let expanded = false
+  /** True while the custom ball↔dialog choreography is running. */
+  let morphBusy = false
+  /** Fallback while the running host predates the non-continuous pause fix. */
+  let typingHold = false
+  let voiceTogglePending = false
   /** Whether the user opened the conversation dropdown (cards can force it visible separately). */
   let dropdownOpen = false
   let pinned = false
@@ -729,9 +734,17 @@ function main() {
     layoutState = state
     document.body.dataset.dock = state.dock === 'left' || state.dock === 'right' ? state.dock : 'center'
     document.body.dataset.mode = state.mode === 'expanded' ? 'expanded' : 'collapsed'
+    document.body.classList.toggle('compact', state.compact === true)
+    const edgeDock = state.edgeDock === 'left' || state.edgeDock === 'right' ? state.edgeDock : ''
+    document.body.classList.toggle('edge-docked', edgeDock !== '')
+    if (edgeDock !== '') document.body.dataset.edgeDock = edgeDock
+    else delete document.body.dataset.edgeDock
     document.body.classList.toggle('pill', false)
     syncLassoSatellitePosition()
     requestAnimationFrame(() => { syncLassoSatellitePosition() })
+    // Native morphs and transitions resize at fractional frames; always republish
+    // hit regions for the settled layout (the main process re-sends it after snaps).
+    scheduleHitRegionsRefresh()
     if (expanded) schedulePanelResize()
   }
 
@@ -926,6 +939,220 @@ function main() {
     }
   }
 
+  function canRunMorph() {
+    return typeof Element !== 'undefined'
+      && typeof Element.prototype.animate === 'function'
+      && !(typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  }
+
+  function morphDelay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  function clearMorphComposerStyles() {
+    for (const prop of ['visibility', 'opacity', 'transform', 'clip-path']) {
+      composer.style.removeProperty(prop)
+    }
+  }
+
+  /**
+   * Click from the compact ball (or the side tab): grow the whale to 86px, spin it
+   * one counter-clockwise turn, release a white droplet when its head points down,
+   * let the droplet fall and spread into the input bar as the whale finishes the
+   * turn, then let the controls surface from white into their normal colour.
+   */
+  async function playOpenMorph() {
+    const avatar = document.querySelector('#ball-avatar')
+    const animations = []
+    if (!avatar) {
+      document.body.classList.remove('morph-opening', 'morph-spin')
+      return false
+    }
+    try {
+      if (!expanded || !indicator || !document.body.classList.contains('morph-opening')) return false
+      // The window is already at its final transparent stage bounds. Grow the normal
+      // 86px indicator with ONE transform scale around its centre: no cross-engine
+      // native-window tween vs CSS left/width easing mismatch can make it wobble.
+      const grow = indicator.animate([
+        { transform: 'scale(0.5)' },
+        { transform: 'scale(1)' },
+      ], { duration: 300, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'both' })
+      animations.push(grow)
+      await grow.finished
+      if (!expanded) return false
+      document.body.classList.add('morph-spin')
+      // One continuous, symmetric ease-in-out turn (no stop/deceleration at
+      // -90°). With this curve the head points down at 33.5% of the 1050ms turn
+      // (352ms), leaving 698ms: exactly the 300ms drop + 400ms spread below.
+      const spin = avatar.animate([
+        { transform: 'rotate(0deg)' },
+        { transform: 'rotate(-360deg)' },
+      ], { duration: 1050, easing: 'cubic-bezier(0.37, 0, 0.63, 1)', fill: 'both' })
+      animations.push(spin)
+
+      // A counter-clockwise quarter turn points the (left-facing) whale head down.
+      await morphDelay(352)
+      if (!expanded) return false
+      // The droplet always falls straight under the whale, even when a left/right
+      // dock has moved the mark away from the centre of the 580px composer.
+      const dropOriginX = Math.max(0, Math.min(560,
+        (layoutState && typeof layoutState.anchorX === 'number' ? layoutState.anchorX : 310) - 20))
+      const circleClip = (diameter) => {
+        const vertical = Math.round((52 - diameter) * 5) / 10
+        const left = Math.round((dropOriginX - diameter / 2) * 10) / 10
+        const right = Math.round((580 - dropOriginX - diameter / 2) * 10) / 10
+        // Border-radius percentages in clip-path resolve against the 580×52 reference
+        // box, not the clipped square; use px so this is a true circle, not an ellipse.
+        return `inset(${vertical}px ${right}px ${vertical}px ${left}px round ${diameter / 2}px)`
+      }
+      composer.style.visibility = 'visible'
+      const drop = composer.animate([
+        { opacity: 0, transform: 'translate(-50%, -36px)', clipPath: circleClip(0) },
+        { opacity: 1, transform: 'translate(-50%, -36px)', clipPath: circleClip(12), offset: 0.14 },
+        { opacity: 1, transform: 'translate(-50%, -35px)', clipPath: circleClip(22), offset: 0.26, easing: 'cubic-bezier(0.45, 0, 0.82, 0.45)' },
+        { opacity: 1, transform: 'translate(-50%, 1.5px)', clipPath: circleClip(22), offset: 0.82, easing: 'ease-out' },
+        { opacity: 1, transform: 'translate(-50%, -1px)', offset: 0.92 },
+        { opacity: 1, transform: 'translate(-50%, 0px)', clipPath: circleClip(22), offset: 1 },
+      ], { duration: 300, fill: 'both' })
+      animations.push(drop)
+      await drop.finished
+      if (!expanded) return false
+      composer.style.opacity = '1'
+      composer.style.transform = 'translate(-50%, 0)'
+      composer.style.clipPath = circleClip(22)
+      drop.cancel()
+
+      // The white circle stretches out to both sides. This lasts exactly as long as
+      // the whale's remaining -90° → -360° turn back to its normal pose.
+      const spread = composer.animate([
+        { clipPath: circleClip(22) },
+        { clipPath: 'inset(0px 0px 0px 0px round 26px)' },
+      ], { duration: 400, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'both' })
+      animations.push(spread)
+      await Promise.all([spread.finished, spin.finished])
+      if (!expanded) return false
+      composer.style.clipPath = 'inset(0px 0px 0px 0px round 26px)'
+      spread.cancel()
+
+      // The pill is complete. Now the controls surface, first as white glyphs,
+      // then gradually settle into their normal dark/coloured appearance.
+      const kids = Array.from(composer.children).filter((child) => {
+        if (child.hidden) return false
+        return getComputedStyle(child).display !== 'none'
+      })
+      const reveals = kids.map((child, i) => child.animate([
+        { opacity: 0, filter: 'brightness(0) invert(1)' },
+        { opacity: 1, filter: 'brightness(0) invert(1)', offset: 0.32 },
+        { opacity: 1, filter: 'brightness(1) invert(0)' },
+      ], { duration: 520, delay: i * 32, easing: 'cubic-bezier(0.22, 0.7, 0.3, 1)', fill: 'both' }))
+      animations.push(...reveals)
+      await Promise.all(reveals.map((a) => a.finished))
+      if (!expanded) return false
+
+      // Keep the revealed children over the old sk-bar-content-in rule for as long
+      // as the dialog stays open; restore ordinary styles on the next close.
+      document.body.classList.add('morph-complete')
+      document.body.classList.remove('morph-opening', 'morph-spin')
+      for (const a of animations) a.cancel()
+      clearMorphComposerStyles()
+      scheduleHitRegionsRefresh()
+      return true
+    } catch {
+      return false
+    } finally {
+      if (!expanded || !document.body.classList.contains('morph-complete')) {
+        for (const a of animations) { try { a.cancel() } catch { /* already cancelled */ } }
+        document.body.classList.remove('morph-opening', 'morph-spin')
+        clearMorphComposerStyles()
+      }
+    }
+  }
+
+  /**
+   * Reverse choreography: the controls whiten and disappear, the dialog contracts
+   * into the white circle while the whale turns head-down, the circle rises back
+   * into the whale as it finishes the clockwise turn, then the ball shrinks.
+   * Returns a cleanup callback; call it only after setExpanded(false) has applied.
+   */
+  async function playCloseMorph() {
+    const avatar = document.querySelector('#ball-avatar')
+    const animations = []
+    if (!avatar) return null
+    const cleanup = () => {
+      for (const a of animations) { try { a.cancel() } catch { /* already cancelled */ } }
+      document.body.classList.remove('morph-closing', 'morph-spin', 'morph-complete')
+    }
+    try {
+      document.body.classList.add('morph-closing', 'morph-spin')
+      const closeOriginX = Math.max(0, Math.min(560,
+        (layoutState && typeof layoutState.anchorX === 'number' ? layoutState.anchorX : 310) - 20))
+      const circleClip = (diameter) => {
+        const vertical = Math.round((52 - diameter) * 5) / 10
+        const left = Math.round((closeOriginX - diameter / 2) * 10) / 10
+        const right = Math.round((580 - closeOriginX - diameter / 2) * 10) / 10
+        return `inset(${vertical}px ${right}px ${vertical}px ${left}px round ${diameter / 2}px)`
+      }
+      // Same symmetric curve clockwise. It passes the head-down 270° at 66.5%
+      // of 1050ms (698ms), exactly when the dialog has retracted to the circle.
+      const spin = avatar.animate([
+        { transform: 'rotate(0deg)' },
+        { transform: 'rotate(360deg)' },
+      ], { duration: 1050, easing: 'cubic-bezier(0.37, 0, 0.63, 1)', fill: 'both' })
+      animations.push(spin)
+      const kids = Array.from(composer.children).filter((child) => {
+        if (child.hidden) return false
+        return getComputedStyle(child).display !== 'none'
+      })
+      const fades = kids.map((child, i) => child.animate([
+        { opacity: 1, filter: 'brightness(1) invert(0)' },
+        { opacity: 1, filter: 'brightness(0) invert(1)', offset: 0.58 },
+        { opacity: 0, filter: 'brightness(0) invert(1)' },
+      ], { duration: 300, delay: i * 12, easing: 'cubic-bezier(0.45, 0, 0.55, 1)', fill: 'both' }))
+      animations.push(...fades)
+
+      // Same leg reversed: normal pose → head down, while the dialog retracts to a circle.
+      const contract = composer.animate([
+        { clipPath: 'inset(0px 0px 0px 0px round 26px)', transform: 'translate(-50%, 0)' },
+        { clipPath: circleClip(22) },
+      ], { duration: 698, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'both' })
+      animations.push(contract)
+      await contract.finished
+      if (!expanded) return cleanup
+
+      // Now the circle pops back up into the whale; the whale finishes its turn.
+      const lift = composer.animate([
+        { transform: 'translate(-50%, 0)', opacity: 1 },
+        { transform: 'translate(-50%, -36px)', opacity: 0 },
+      ], { duration: 230, easing: 'cubic-bezier(0.45, 0, 0.55, 1)', fill: 'both' })
+      animations.push(lift)
+      await Promise.all([lift.finished, spin.finished])
+      await Promise.all(fades.map((a) => a.finished))
+      return cleanup
+    } catch {
+      cleanup()
+      return null
+    }
+  }
+
+  async function quickTuckWithMorph() {
+    if (!expanded || morphBusy) return
+    if (!canRunMorph()) {
+      await setExpanded(false, true, undefined, true)
+      return
+    }
+    morphBusy = true
+    let cleanup = null
+    try {
+      cleanup = await playCloseMorph()
+      if (expanded) await setExpanded(false, true, undefined, true)
+    } finally {
+      if (cleanup) cleanup()
+      else document.body.classList.remove('morph-closing', 'morph-spin')
+      morphBusy = false
+      scheduleHitRegionsRefresh()
+    }
+  }
+
   async function openInput({ focus = true } = {}) {
     if (pageClosed()) return
     await setExpanded(true)
@@ -940,29 +1167,41 @@ function main() {
     await setExpanded(false, force)
   }
 
-  async function setExpanded(next, force = false, height) {
+  async function setExpanded(next, force = false, height, compactAfter = false) {
     if (pageClosed()) return
     if (next) {
       const wasExpanded = expanded
+      const fromMorphBall = document.body.classList.contains('compact')
+      const morph = fromMorphBall && canRunMorph()
       const targetHeight = typeof height === 'number' && Number.isFinite(height)
         ? height
         : (wasExpanded && layoutState !== undefined ? undefined : 0)
       if (!wasExpanded) {
         resizeToken++
         lastRequestedPanelHeight = -1
-        playMarkPlip()
+        if (!morph) playMarkPlip()
+      }
+      if (morph) {
+        morphBusy = true
+        document.body.classList.add('morph-opening')
       }
       expanded = true
       document.body.classList.add('expanded')
       composer.setAttribute('aria-hidden', 'false')
-      assignPinned(true)
+      if (!typingHold) assignPinned(true)
       let state
       try {
-        state = await api.setExpanded?.(true, targetHeight)
+      state = await api.setExpanded?.(true, targetHeight)
       } catch {
         state = undefined
       }
-      if (!expanded) return
+      if (!expanded) {
+        if (morph) {
+          morphBusy = false
+          document.body.classList.remove('morph-opening', 'morph-spin')
+        }
+        return
+      }
       if (state !== null && typeof state === 'object') applyLayout(state)
       syncPanelVisibility()
       renderVoiceCaption()
@@ -973,9 +1212,14 @@ function main() {
       positionJumpToLatest()
       if (followBottom) scheduleScrollToLatest()
       schedulePanelResize()
+      if (morph) {
+        await playOpenMorph()
+        morphBusy = false
+      }
       return
     }
     if (!force && (asking() || tccGateVisible)) return
+    document.body.classList.remove('morph-complete')
     expanded = false
     dropdownOpen = false
     historyOpen = false
@@ -989,7 +1233,9 @@ function main() {
     assignPinned(false)
     let state
     try {
-      state = await api.setExpanded?.(false)
+      state = compactAfter && typeof api.quickTuck === 'function'
+        ? await api.quickTuck()
+        : await api.setExpanded?.(false)
     } catch {
       state = undefined
     }
@@ -1147,6 +1393,34 @@ function main() {
     return false
   }
 
+  /**
+   * Voice button click. A host that knows how to pause non-continuous listening
+   * answers with a changed voiceMode. On an older host (still loaded until the
+   * next DSH restart) the toggle is a no-op in wake-word mode, so fall back to
+   * toggling the host's existing pin/command column: unpinned → "typing"
+   * (wake-only/quiet), pinned → continue command listening.
+   */
+  async function toggleVoiceButton() {
+    if (voiceTogglePending) return
+    voiceTogglePending = true
+    try {
+      const before = voiceMode
+      toggleVoice()
+      await morphDelay(320)
+      if (voiceMode !== before) return
+      if (!expanded) return
+      if (pinned) {
+        typingHold = true
+        assignPinned(false)
+      } else {
+        typingHold = false
+        assignPinned(true)
+      }
+    } finally {
+      voiceTogglePending = false
+    }
+  }
+
   function activateCapsule() {
     if (pageClosed() || expanded) return
     const kind = capsule.dataset.kind
@@ -1266,6 +1540,7 @@ function main() {
   function setVoiceMode(mode) {
     if (mode !== 'off' && mode !== 'wake' && mode !== 'command' && mode !== 'interject') return
     voiceMode = mode
+    if (typingHold && (mode === 'command' || mode === 'interject')) typingHold = false
     if (mode === 'off' || mode === 'wake') {
       voiceSpeaking = false
       voiceSpeechOpen = false
@@ -1326,6 +1601,32 @@ function main() {
     }, VOICE_CAPTION_MS)
   }
 
+  /**
+   * Legacy wake-word mode: the host sends a final transcript after the wake phrase.
+   * v1.7.6 only rendered it as a caption, so a spoken command never reached the agent.
+   * Submit it through the same path as a typed command (including any attachment).
+   */
+  function acceptVoicePrompt(text) {
+    if (typeof text !== 'string') return
+    const spoken = text.trim()
+    if (spoken === '' || voiceMode !== 'command') return
+    showVoiceFinal(spoken)
+    if (spoken.length > PROMPT_LIMIT) {
+      status.textContent = messages.tooLong
+      schedulePanelResize()
+      return
+    }
+    const payload = composeSend(spoken, attachedSelection)
+    const lassoId = attachedLasso?.selectionId
+    setAttachedSelection('')
+    clearLassoChip()
+    setHistoryOpen(false)
+    setPermissionOpen(false)
+    pinToLatest()
+    api.send(payload, lassoId)
+    prompt.focus()
+  }
+
   function reportPinned() {
     if (typeof api.reportPinned === 'function') api.reportPinned(pinned)
   }
@@ -1339,6 +1640,7 @@ function main() {
 
   /** Input clicks/focus pin the voice session to this conversation. */
   function pinBall() {
+    if (typingHold) return
     assignPinned(true)
   }
 
@@ -3132,9 +3434,16 @@ function main() {
    * passed the 4px threshold. Stop / minimize / voice / conversation controls are
    * separate buttons and never enter this handler.
    */
-  function bindDragHandle(element, activate) {
+  function dragTargetIsControl(event) {
+    const target = event.target
+    return target instanceof Element
+      && target.closest('button,input,textarea,select,a,label,[contenteditable="true"],[role="button"]') !== null
+  }
+
+  function bindDragHandle(element, activate, ignoreInteractive = false) {
     element.addEventListener('pointerdown', (event) => {
       if (!isPrimaryButton(event)) return
+      if (ignoreInteractive && dragTargetIsControl(event)) return
       dragging = false
       skipClick = false
       beginPointer(element, event)
@@ -3172,8 +3481,18 @@ function main() {
     })
   }
 
-  bindDragHandle(ball, () => openInput({ focus: true }))
+  // The whale is a toggle: first click opens the dialog; while it is open, a second
+  // click quickly tucks everything back into the compact floating ball.
+  bindDragHandle(ball, () => {
+    if (morphBusy) return
+    if (expanded) void quickTuckWithMorph()
+    else void openInput({ focus: true })
+  })
   bindDragHandle(capsuleMain, () => activateCapsule())
+  // The expanded dialog is draggable from its chrome too (never from its editable text or buttons).
+  const panelToolbar = document.querySelector('#panel-toolbar')
+  bindDragHandle(composer, () => {}, true)
+  if (panelToolbar !== null) bindDragHandle(panelToolbar, () => {}, true)
 
   // Hover X: hide the widget window only (listening / running continue in the host).
   minimizeButton.addEventListener('pointerdown', (event) => { event.stopPropagation() })
@@ -3192,8 +3511,9 @@ function main() {
   voiceToggle.addEventListener('click', (event) => {
     event.preventDefault()
     event.stopPropagation()
-    toggleVoice()
-    if (expanded) prompt.focus({ preventScroll: true })
+    void toggleVoiceButton().then(() => {
+      if (expanded) prompt.focus({ preventScroll: true })
+    })
   })
 
   // Camera / viewfinder button (expanded input bar only): arm the fullscreen
@@ -3637,13 +3957,18 @@ function main() {
   api.onReset(() => { stage({ type: 'reset' }) })
   api.onPin?.(() => { void pinFromHost() })
   api.onUnpin?.(() => { unpinFromHost() })
+  document.querySelector('#settings-toggle')?.addEventListener('click', (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    api.openVoiceSettings?.()
+  })
   // Thin Skydive voice layer: state lights + one transient caption. These hooks only
   // read host-owned state; they never open/pin the panel, send a prompt or edit the
   // transcript. `onVoiceSpeaking` is optional so an older preload keeps working.
   api.onVoiceMode?.((mode) => { setVoiceMode(mode) })
   api.onVoiceLevel?.((level) => { setVoiceLevel(level) })
   api.onVoiceSpeech?.((open) => { setVoiceSpeech(open) })
-  api.onVoicePrompt?.((text) => { showVoiceFinal(text) })
+  api.onVoicePrompt?.((text) => { acceptVoicePrompt(text) })
   api.onVoiceSpeaking?.((speaking) => { setVoiceSpeaking(speaking) })
   api.onTypingToggle?.(() => { handleTypingToggle() })
   api.onAttach((text) => {
